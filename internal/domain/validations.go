@@ -8,11 +8,11 @@ import (
 func ValidateLength(str string, min, max int) error {
 	length := utf8.RuneCountInString(str)
 
-	if length < min {
+	if length <= min {
 		return ErrTooShort
 	}
 
-	if length > max {
+	if length >= max {
 		return ErrTooLong
 	}
 
