@@ -83,7 +83,9 @@ func TestMailerUseCase_ProcessTask(t *testing.T) {
 				},
 			}
 
-			uc := usecase.NewMailerUseCase(mockSender)
+			cfg := usecase.Config{"localhost:3000", "http"}
+
+			uc := usecase.NewMailerUseCase(mockSender, cfg)
 
 			err := uc.ProcessTask(context.Background(), tt.recipient, tt.template, tt.data)
 
