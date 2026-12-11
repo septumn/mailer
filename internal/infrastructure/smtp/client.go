@@ -18,16 +18,42 @@ type Config struct {
 	From, User, Pass string
 }
 
+type Status string
+
+const (
+	running    Status = "running"
+	connecting Status = "connecting"
+	stopped    Status = "stopped"
+)
+
 type Client struct {
 	cfg Config
 
 	client   *smtp.Client
 	renderer *Renderer
-	mu       sync.Mutex
+	status   Status
+	mu       sync.RWMutex
 }
 
 func New(cfg Config) (*Client, error) {
-	c := &Client{cfg: cfg}
+	renderer, err := NewRenderer()
+	if err != nil {
+		return nil, fmt.Errorf("new renderer: %w", err)
+	}
+
+	c := &Client{cfg: cfg, renderer: renderer}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := connect(c); err != nil {
+		return nil, fmt.Errorf("connect: %w", err)
+	}
+
+	return c, nil
+}
+
+func connect(c *Client) error {
+	c.status = connecting
 
 	addr := net.JoinHostPort(c.cfg.Host, c.cfg.Port)
 	dialer := &tls.Dialer{
@@ -37,36 +63,89 @@ func New(cfg Config) (*Client, error) {
 
 	conn, err := dialer.Dial("tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("tls dial: %w", err)
+		c.status = stopped
+
+		return fmt.Errorf("dialer dial: %w", err)
 	}
 
 	client, err := smtp.NewClient(conn, c.cfg.Host)
 	if err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("new smtp client: %w", err)
+		c.status = stopped
+
+		return fmt.Errorf("smtp new client: %w", err)
 	}
 
 	auth := smtp.PlainAuth("", c.cfg.User, c.cfg.Pass, c.cfg.Host)
 	if err := client.Auth(auth); err != nil {
 		client.Close()
-		return nil, fmt.Errorf("smtp client auth: %w", err)
-	}
+		c.status = stopped
 
-	renderer, err := NewRenderer()
-	if err != nil {
-		client.Close()
-		return nil, fmt.Errorf("new renderer: %w", err)
+		return fmt.Errorf("smtp client auth: %w", err)
 	}
 
 	c.client = client
-	c.renderer = renderer
+	c.status = running
 
-	return c, nil
+	return nil
+}
+
+func (c *Client) reconnect() error {
+	_ = c.close()
+
+	if err := connect(c); err != nil {
+		return fmt.Errorf("connect: %w", err)
+	}
+
+	return nil
+}
+
+func (c *Client) EnsureConnected() error {
+	c.mu.Lock()
+
+	if c.client != nil && c.status == running {
+		c.mu.Unlock()
+		return nil
+	}
+
+	if c.status == connecting {
+		c.mu.Unlock()
+		time.Sleep(3 * time.Second)
+
+		c.mu.Lock()
+		if c.status != running {
+			if err := c.reconnect(); err != nil {
+				c.mu.Unlock()
+				return fmt.Errorf("smtp client reconnect: %w", err)
+			}
+		}
+	}
+
+	if c.client == nil || c.status != running {
+		if err := c.reconnect(); err != nil {
+			c.mu.Unlock()
+			return fmt.Errorf("smtp client reconnect: %w", err)
+		}
+	}
+
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *Client) GetStatus() Status {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.status
 }
 
 func (c *Client) Send(ctx context.Context, recipient task.Recipient, template task.Template, data task.Data) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+
+	if err := c.EnsureConnected(); err != nil {
+		return fmt.Errorf("ensure connected: %w", err)
 	}
 
 	to := string(recipient)
@@ -131,12 +210,11 @@ func (c *Client) sendMessage(ctx context.Context, client *smtp.Client, to string
 	}
 
 	if err := client.Rcpt(to); err != nil {
-		_ = c.close()
+		_ = client.Reset()
 		return fmt.Errorf("client recipient: %w", err)
 	}
 
 	if err := ctx.Err(); err != nil {
-		_ = c.close()
 		return err
 	}
 
@@ -160,18 +238,19 @@ func (c *Client) sendMessage(ctx context.Context, client *smtp.Client, to string
 }
 
 func (c *Client) close() error {
+	c.status = stopped
+
 	if c.client == nil {
 		return nil
 	}
 
-	defer func() {
-		c.client = nil
-	}()
+	err := c.client.Close()
+	c.client = nil
 
-	return c.client.Close()
+	return err
 }
 
-func (c *Client) GentleClose() error {
+func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -183,6 +262,7 @@ func (c *Client) GentleClose() error {
 		}
 
 		c.client = nil
+		c.status = stopped
 	}
 
 	return nil
